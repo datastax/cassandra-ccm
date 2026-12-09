@@ -234,3 +234,17 @@ Hyper Converged Database (HCD)
 ------------------------------
 
 The `--hcd` option must be used with the `ccm create` command. See the `ccm create -h` help for assistance.
+
+The HCD install directory (`--install-dir`, `install_dir`, or `clone:<dir>` as a version) can be either of:
+
+* the packaged distribution, `<hcd repo>/distribution/hcd/target/hcd` (created by `./mvnw verify`), or
+* the HCD repository root, which is resolved to the packaged distribution above.
+
+Anything else fails with an explicit error that explains how to build HCD; there is no fallback to a downloaded HCD.
+The cluster version is the HCD product version (e.g. `2.0.9`), while nodes get the version of the underlying Cassandra
+engine (e.g. `5.0.7.0`, taken from `bin/hcd cassandra -v`), as the engine version selects the config files and options.
+
+Switching a DSE cluster to HCD in place (as the dtest DSE to HCD upgrade tests do) means stopping the nodes, setting
+`cluster.__class__ = HcdCluster` and `node.__class__ = HcdNode`, and calling `node.set_install_dir(version='clone:<hcd dir>')`.
+The data directories are kept. HCD only starts on DSE data when `-Dcassandra.ignore_dc=true` is passed and the DSE
+`LocalStrategy` keyspaces (`dse_insights_local`, `dse_system_local`) have been dropped before DSE was stopped.

@@ -1948,7 +1948,9 @@ class Node(object):
 
         common.replace_in_file(conf_file, jmx_port_pattern, jmx_port_setting)
 
-        if common.is_modern_windows_install(self.get_version_from_build(node_path=self.get_path())):
+        # use the node's own install dir: cluster.conf may still point to the previous distribution while a node is
+        # being switched to another one (e.g. DSE -> HCD)
+        if common.is_modern_windows_install(self.get_version_from_build(install_dir=self.get_install_dir())):
             dst = os.path.join(self.get_conf_dir(), common.CASSANDRA_WIN_ENV)
             replacements = [
                 ('env:CASSANDRA_HOME =', '        $env:CASSANDRA_HOME="%s"' % self.get_install_dir()),
