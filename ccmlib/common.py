@@ -767,6 +767,15 @@ def get_supported_jdk_versions_from_dist(install_dir):
     or from cassandra.in.sh (binary distributions) if such information is present (5.0+ for source, 5.1+ for binary).
     """
 
+    # DSE distributions do not declare the Java versions they support, derive them from the DSE version
+    if os.path.exists(os.path.join(install_dir, BIN_DIR, 'dse')):
+        dse_version = extension.get_cluster_class(install_dir).getNodeClass().get_version_from_build(install_dir)
+        if dse_version >= LooseVersion('6.9'):
+            # DSE 6.9 supports only Java 11
+            return [11]
+        # DSE 6.8 and earlier support only Java 8
+        return [8]
+
     # source distributions have supported Java versions specified in build.xml since 5.0
     versions = get_supported_jdk_versions_internal(os.path.join(install_dir, 'build.xml'),
                                                    'name="java\\.supported" value="([0-9.,]+)"')

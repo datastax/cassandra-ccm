@@ -18,19 +18,20 @@
 
 from __future__ import absolute_import
 
+import glob
 import os
 import re
 import subprocess
 import shutil
 import tarfile
 import tempfile
-from argparse import ArgumentError
-from distutils.version import LooseVersion
+from six.moves import urllib
 
 from ccmlib import common, repository
 from ccmlib.cluster import Cluster
 from ccmlib.common import ArgumentError, rmdirs
 from ccmlib.hcd.hcd_node import HcdNode
+from ccmlib.version import LooseVersion
 
 try:
     import ConfigParser
@@ -73,7 +74,7 @@ class HcdCluster(Cluster):
     @staticmethod
     def getConfDir(install_dir):
         if isHcd(install_dir):
-            return os.path.join(install_dir, HCD_CASSANDRA_CONF_DIR)
+            return os.path.join(resolve_hcd_home(install_dir), HCD_CASSANDRA_CONF_DIR)
         raise RuntimeError("illegal call to HcdCluster.getConfDir() when not HCD")
 
     @staticmethod
@@ -98,7 +99,7 @@ class HcdCluster(Cluster):
         return False
 
     def load_from_repository(self, version, verbose):
-        return setup_hcd(version, verbose)
+        return setup_hcd(version, getattr(self, 'hcd_username', None), getattr(self, 'hcd_password', None), verbose)
 
     def load_credentials_from_file(self, hcd_credentials_file):
         # Use .hcd.ini if it exists in the default .ccm directory.
@@ -112,9 +113,9 @@ class HcdCluster(Cluster):
             parser.read(hcd_credentials_file)
             if parser.has_section('hcd_credentials'):
                 if parser.has_option('hcd_credentials', 'hcd_username'):
-                    self.dse_username = parser.get('hcd_credentials', 'hcd_username')
+                    self.hcd_username = parser.get('hcd_credentials', 'hcd_username')
                 if parser.has_option('hcd_credentials', 'hcd_password'):
-                    self.dse_password = parser.get('hcd_credentials', 'hcd_password')
+                    self.hcd_password = parser.get('hcd_credentials', 'hcd_password')
             else:
                 common.warning("{} does not contain a 'hcd_credentials' section.".format(hcd_credentials_file))
 
@@ -123,11 +124,28 @@ class HcdCluster(Cluster):
 
     def cassandra_version(self):
         if self._cassandra_version is None:
-            self._cassandra_version = get_hcd_cassandra_version(self.get_install_dir())
+            install_dir = self.get_install_dir()
+            if os.path.exists(os.path.join(install_dir, common.BIN_DIR, 'hcd')):
+                self._cassandra_version = get_hcd_cassandra_version(install_dir)
+            else:
+                # The cluster's install dir still belongs to another product: this happens while nodes are
+                # being upgraded to HCD one by one (the cluster class was switched, its install dir was not).
+                # The nodes that were already switched know which HCD they run.
+                for node in self.nodelist():
+                    if isinstance(node, HcdNode):
+                        return node.get_cassandra_version()
+                raise common.CCMError("Cannot determine the HCD version: the cluster install dir '{}' is not an HCD "
+                                      "installation and no node has been switched to HCD yet".format(install_dir))
+        return self._cassandra_version
+
+    def _node_cassandra_version(self):
+        # the product version (e.g. 2.0.9) must not be mistaken for a Cassandra version (it would select the
+        # Cassandra < 2.1 configuration), so use the engine version of the (new) install dir
+        self._cassandra_version = get_hcd_cassandra_version(self.get_install_dir())
         return self._cassandra_version
 
 
-def download_hcd_version(version, username, password, verbose=False):
+def download_hcd_version(version, username=None, password=None, verbose=False):
     url = HCD_ARCHIVE
     if repository.CCM_CONFIG.has_option('repositories', 'hcd'):
         url = repository.CCM_CONFIG.get('repositories', 'hcd')
@@ -159,31 +177,66 @@ def download_hcd_version(version, username, password, verbose=False):
         raise ArgumentError("Unable to uncompress downloaded file: %s" % str(e))
 
 
-def setup_hcd(version, verbose=False):
+def setup_hcd(version, username=None, password=None, verbose=False):
     (cdir, version, fallback) = repository.__setup(version, verbose)
     if cdir:
         return (cdir, version)
     cdir = repository.version_directory(version)
     if cdir is None:
-        download_hcd_version(version, verbose=verbose)
+        download_hcd_version(version, username, password, verbose=verbose)
         cdir = repository.version_directory(version)
     return (cdir, version)
 
 
+# Where the packaged HCD distribution ends up when HCD is built from its source repository
+HCD_BUILD_OUTPUT_DIR = os.path.join('distribution', 'hcd', 'target', 'hcd')
+
+
+def resolve_hcd_home(install_dir):
+    """
+    Returns the directory of the packaged HCD distribution (the one that contains `bin/hcd`, `lib/hcd-core-*.jar`
+    and `resources/{hcd,cassandra}`) for an `install_dir` that is either:
+      - an unpacked HCD distribution (e.g. the extracted `hcd-<version>-bin.tar.gz`), or
+      - the root of the HCD source repository that has been built (`./mvnw verify`), in which case the
+        distribution is `<install_dir>/distribution/hcd/target/hcd`.
+    The source repository root also has a `bin/hcd`, but it is not runnable (several hcd-core jars in `build/`),
+    so the build output is preferred when present.
+    Never falls back to anything else: if there is no distribution, an ArgumentError explains what is missing.
+    """
+    if install_dir is None:
+        raise ArgumentError('Undefined installation directory')
+    built = os.path.join(install_dir, HCD_BUILD_OUTPUT_DIR)
+    if os.path.isfile(os.path.join(built, common.BIN_DIR, 'hcd')):
+        return os.path.realpath(built)
+    if os.path.isfile(os.path.join(install_dir, common.BIN_DIR, 'hcd')) \
+            and glob.glob(os.path.join(install_dir, 'lib', 'hcd-core-*.jar')):
+        return install_dir
+    raise ArgumentError("'%s' is not an HCD distribution nor a built HCD source tree: expected either "
+                        "<dir>/bin/hcd together with <dir>/lib/hcd-core-*.jar, or <dir>/%s/bin/hcd "
+                        "(build HCD first, e.g. `./mvnw verify -DskipTests -DskipDocker -DskipDeb -DskipRPM -DskipCqlsh`)"
+                        % (install_dir, HCD_BUILD_OUTPUT_DIR))
+
+
 def get_hcd_version(install_dir):
-    """ look for a hcd*.jar and extract the version number """
-    for root, dirs, files in os.walk(install_dir):
-        for file in files:
-            match = re.search('^hcd(?:-core)?-([0-9.]+)(?:-.*)?\.jar', file)
-            if match:
-                return match.group(1)
+    """ look for the hcd-core jar of the distribution and extract the version number """
+    for jar in glob.glob(os.path.join(resolve_hcd_home(install_dir), 'lib', 'hcd*.jar')):
+        match = re.search(r'^hcd(?:-core)?-([0-9.]+)(?:-.*)?\.jar', os.path.basename(jar))
+        if match:
+            return match.group(1)
     return None
 
 
 def get_hcd_cassandra_version(install_dir):
     # for this to work, the current JAVA_HOME must already be appropriate
-    hcd_cmd = os.path.join(install_dir, 'bin', 'hcd')
-    (output, stderr) = subprocess.Popen([hcd_cmd, "cassandra", '-v'], stdout=subprocess.PIPE, stderr=subprocess.PIPE).communicate()
+    hcd_home = resolve_hcd_home(install_dir)
+    hcd_cmd = os.path.join(hcd_home, 'bin', 'hcd')
+    # make sure that the version is the one of the given distribution and not of a distribution that happens to be
+    # configured in the environment of the caller
+    env = os.environ.copy()
+    for var in ('HCD_CONF', 'HCD_LIB', 'CASSANDRA_HOME', 'CASSANDRA_CONF'):
+        env.pop(var, None)
+    env['HCD_HOME'] = hcd_home
+    (output, stderr) = subprocess.Popen([hcd_cmd, "cassandra", '-v'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env).communicate()
     # just take the last line to avoid any possible logback log lines
     output = output.decode('utf-8').rstrip().split('\n')[-1]
     match = re.search('([0-9.]+)(?:-.*)?', str(output))
